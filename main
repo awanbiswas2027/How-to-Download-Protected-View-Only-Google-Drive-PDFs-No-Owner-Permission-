@@ -1,0 +1,256 @@
+(async () => {
+  const opt = {
+    totalPages: 0,       // 0 = detect or ask
+    scrollSelector: "",  // Optional, e.g. "#viewerContainer"
+    settleMs: 350,
+    timeoutMs: 5000,
+    retries: 2,
+    step: 0.72,
+    quality: 0.96,
+    allowBlankPages: false
+  };
+
+  const all = (s, root = document) => [...root.querySelectorAll(s)];
+  const wait = ms => new Promise(r => setTimeout(r, ms));
+  const log = (...a) => console.log("[PDF]", ...a);
+  const fail = msg => { throw new Error(msg); };
+  const valid = n => Number.isSafeInteger(n) && n > 0 && n <= 1000000;
+  let stopped = false;
+  const stop = e => { if (e.key === "Escape") stopped = true; };
+  const check = () => { if (stopped) fail("Stopped."); };
+
+  function save(blob) {
+    check();
+    const a = document.createElement("a");
+    const url = URL.createObjectURL(blob);
+    a.href = url;
+    a.download = "download.pdf";
+    document.body.append(a);
+    a.click();
+    a.remove();
+    setTimeout(() => URL.revokeObjectURL(url), 60000);
+    log("Requested download.pdf. Check Chrome's Downloads list.");
+  }
+
+  async function original() {
+    const doc = window.PDFViewerApplication?.pdfDocument;
+    let file;
+    if (doc?.getData) {
+      file = new Blob([await doc.getData()], {type: "application/pdf"});
+    } else {
+      const embeds = all('embed[type="application/pdf"],object[type="application/pdf"],iframe[src]')
+        .filter(e => e.tagName !== "IFRAME" || /\.pdf(?:[?#]|$)/i.test(e.src));
+      const url = document.contentType === "application/pdf" ? location.href :
+        embeds.length === 1 ? embeds[0].src || embeds[0].data : "";
+      if (!/^(https?:|blob:)/i.test(url)) return;
+      const res = await fetch(url, {signal: AbortSignal.timeout(90000)});
+      if (!res.ok || res.status === 206 || res.headers.has("Content-Range")) return;
+      file = await res.blob();
+    }
+    if ((await file.slice(0, 1024).text()).includes("%PDF-") &&
+        (await file.slice(-4096).text()).includes("%%EOF"))
+      return file.slice(0, file.size, "application/pdf");
+  }
+
+  function info(el) {
+    for (let p = el; p && p !== document.body; p = p.parentElement) {
+      const d = p.dataset;
+      const label = [p.getAttribute("aria-label"), p.alt, p.id].join(" ");
+      const m = label.match(/\bpage[\s:_#-]*(\d+)(?:\s*(?:of|\/)\s*(\d+))?\b/i);
+      const n = +d.pageNumber || (/^\d+$/.test(d.pageIndex) ? +d.pageIndex + 1 : 0)
+        || +d.page || +m?.[1] || +p.getAttribute("aria-posinset");
+      if (valid(n)) return {n, total: +m?.[2] || +p.getAttribute("aria-setsize")};
+    }
+    return {};
+  }
+
+  function count() {
+    const q = s => document.querySelector(s);
+    const values = [
+      window.PDFViewerApplication?.pagesCount,
+      +q('#pageNumber[max],input[aria-label*="page" i][max]')?.max,
+      +q("[data-page-count]")?.dataset.pageCount,
+      +q("[data-total-pages]")?.dataset.totalPages,
+      +q("#numPages,.numPages")?.textContent.replace(/,/g,"").match(/\d+/g)?.at(-1),
+      ...all('[aria-setsize],[aria-label*="page" i],img[alt*="page" i]').map(e => info(e).total)
+    ];
+    const totals = [...new Set(values.filter(valid))];
+    return totals.length === 1 ? totals[0] : 0;
+  }
+
+  function media(root) {
+    return all("img,canvas", root).filter(e => {
+      const r = e.getBoundingClientRect();
+      return r.width >= 120 && r.height >= 120 && e.checkVisibility({visibilityProperty:true})
+        && !e.closest('.thumbnail,#thumbnailView,[role="toolbar"],[hidden]')
+        && (e.tagName === "CANVAS" || /^blob:/.test(e.currentSrc || e.src) || info(e).n);
+    }).sort((a,b) => b.clientWidth*b.clientHeight - a.clientWidth*a.clientHeight);
+  }
+
+  function viewer() {
+    if (opt.scrollSelector)
+      return document.querySelector(opt.scrollSelector) || fail("Scroll selector did not match.");
+    const seed = media(document)[0];
+    if (!seed) fail("No pages found. Wait for a page to load and select the PDF frame in DevTools.");
+    for (let p = seed.parentElement; p && p !== document.body; p = p.parentElement) {
+      if (p.scrollHeight > p.clientHeight + 2 && /auto|scroll|overlay/.test(getComputedStyle(p).overflowY))
+        return p;
+    }
+    return document.scrollingElement;
+  }
+
+  function snapshot(e, full = false) {
+    if (!e.isConnected || e.closest('[aria-busy="true"],[data-loaded="false"]')) return;
+    const img = e.tagName === "IMG";
+    if (img && !e.complete) return;
+    const w = img ? e.naturalWidth : e.width, h = img ? e.naturalHeight : e.height;
+    if (!w || !h) return;
+    const c = document.createElement("canvas");
+    c.width = full ? w : 64;
+    c.height = full ? h : 64;
+    const ctx = c.getContext("2d");
+    ctx.fillStyle = "white";
+    ctx.fillRect(0, 0, c.width, c.height);
+    ctx.drawImage(e, 0, 0, c.width, c.height);
+    if (full) return c;
+    if (!opt.allowBlankPages && !ctx.getImageData(0,0,64,64).data.some(x => x < 254)) return;
+    return img ? [e.currentSrc || e.src,w,h].join("|") : c.toDataURL();
+  }
+
+  function makePDF(pages) {
+    const parts = [], offsets = [0];
+    let size = 0;
+    function put(x) {
+      parts.push(x);
+      size += typeof x === "string" ? x.length : x.size;
+    }
+    function obj(id, text, data) {
+      offsets[id] = size;
+      put(id + " 0 obj\n" + text);
+      if (data) {
+        put("\nstream\n");
+        put(data);
+        put("\nendstream");
+      }
+      put("\nendobj\n");
+    }
+    put("%PDF-1.4\n");
+    obj(1, "<< /Type /Catalog /Pages 2 0 R >>");
+    const kids = pages.map((_, i) => (3 + 3*i) + " 0 R").join(" ");
+    obj(2, "<< /Type /Pages /Count " + pages.length + " /Kids [" + kids + "] >>");
+    pages.forEach(({w,h,blob}, i) => {
+      const id = 3 + 3*i, scale = Math.min(0.75, 14400 / Math.max(w,h));
+      const dims = (w*scale).toFixed(3) + " " + (h*scale).toFixed(3);
+      const draw = "q\n" + dims.replace(" ", " 0 0 ") + " 0 0 cm\n/Im Do\nQ\n";
+      obj(id, "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 " + dims +
+        "] /Resources << /XObject << /Im " + (id+1) + " 0 R >> >> /Contents " + (id+2) + " 0 R >>");
+      obj(id+1, "<< /Type /XObject /Subtype /Image /Width " + w + " /Height " + h +
+        " /ColorSpace /DeviceRGB /BitsPerComponent 8 /Filter /DCTDecode /Length " + blob.size + " >>", blob);
+      obj(id+2, "<< /Length " + draw.length + " >>", draw);
+    });
+    const xref = size;
+    put("xref\n0 " + offsets.length + "\n0000000000 65535 f \n");
+    for (const off of offsets.slice(1)) put(String(off).padStart(10,"0") + " 00000 n \n");
+    put("trailer\n<< /Size " + offsets.length + " /Root 1 0 R >>\nstartxref\n" + xref + "\n%%EOF\n");
+    return new Blob(parts, {type:"application/pdf"});
+  }
+
+  async function run() {
+    const file = await original().catch(e => log("Original unavailable:", e.message));
+    if (file) return save(file);
+    const root = viewer(), start = root.scrollTop;
+    const pages = new Map(), slots = [];
+    let total = opt.totalPages || count();
+    const move = top => root.scrollTo({top, behavior:"instant"});
+
+    function locate(e) {
+      const r = e.getBoundingClientRect();
+      const v = root === document.scrollingElement
+        ? {top:0,left:0,bottom:innerHeight,right:innerWidth} : root.getBoundingClientRect();
+      if (r.bottom <= v.top+4 || r.top >= v.bottom-4 || r.right <= v.left || r.left >= v.right) return;
+      const {n} = info(e);
+      const y = r.top - v.top + root.scrollTop, x = r.left - v.left + root.scrollLeft;
+      if (n) return {id:n,n,x,y};
+      let slot = slots.find(p => Math.abs(p.x-x) < 6 && Math.abs(p.y-y) < 6);
+      if (!slot) {
+        slot = {id:"position " + (slots.length+1),x,y};
+        slots.push(slot);
+      }
+      return slot;
+    }
+
+    async function scan() {
+      await wait(opt.settleMs);
+      const until = performance.now() + opt.timeoutMs, prev = new Map();
+      do {
+        check();
+        const seen = new Set();
+        for (const e of media(root)) {
+          const p = locate(e);
+          if (!p || seen.has(p.id)) continue;
+          seen.add(p.id);
+          if (pages.has(p.id)) continue;
+          const state = snapshot(e);
+          if (state && prev.get(p.id) === state) {
+            const c = snapshot(e,true);
+            if (!c) continue;
+            const w = c.width, h = c.height;
+            const blob = await new Promise(r => c.toBlob(r,"image/jpeg",opt.quality));
+            c.width = c.height = 0;
+            if (blob?.type !== "image/jpeg") fail("JPEG encoding failed. Try reducing zoom.");
+            if (locate(e)?.id === p.id && snapshot(e) === state) {
+              pages.set(p.id, {...p,w,h,blob});
+              log("Captured",p.id,"|",pages.size,"/",total || "?");
+            }
+          }
+          prev.set(p.id,state);
+        }
+        if (seen.size && [...seen].every(id => pages.has(id))) return;
+        await wait(160);
+      } while (performance.now() < until);
+    }
+
+    try {
+      log("Keep the tab active. Press Escape on the page to cancel.");
+      for (let pass = 0; pass <= opt.retries; pass++) {
+        const reverse = pass % 2 === 1;
+        move(reverse ? root.scrollHeight : 0);
+        let end = 0;
+        for (let step = 0; ; step++) {
+          if (step > 50000) fail("No end of document found.");
+          await scan();
+          const y = root.scrollTop, limit = root.scrollHeight - root.clientHeight;
+          if (reverse ? y <= 1 : y >= limit-1) {
+            if (++end === 2) break;
+            await wait(opt.settleMs);
+            continue;
+          }
+          end = 0;
+          move(y + (reverse ? -1 : 1) * Math.max(1, Math.floor(root.clientHeight * opt.step)));
+          if (Math.abs(root.scrollTop-y) < 0.5) fail("Scrolling stalled. Set scrollSelector.");
+        }
+        total ||= count() || Number(prompt("Enter the total page count shown in the viewer:"));
+        if (!valid(total)) fail("Cannot verify the page count. Set totalPages.");
+        const list = [...pages.values()];
+        const numbered = list.filter(p => p.n).length;
+        if (numbered && numbered !== list.length) fail("Mixed page types. Set scrollSelector.");
+        if (list.length > total || list.some(p => p.n > total)) fail("Page count mismatch. Check the viewer and totalPages.");
+        if (list.length === total) {
+          if (!numbered) log("Order inferred from page positions. Check the downloaded PDF.");
+          list.sort((a,b) => (a.n-b.n) || (a.y-b.y) || (a.x-b.x));
+          log("Assembling", total, "pages.");
+          return save(makePDF(list));
+        }
+        const missing = numbered ? Array.from({length:total},(_,i) => i+1).filter(n => !pages.has(n)) : [];
+        const reason = numbered ? "Missing pages: " + missing.join(", ") : "Captured " + list.length + " of " + total;
+        if (pass === opt.retries) fail(reason + ". No partial PDF saved.");
+        log(reason, "Retrying...");
+      }
+    } finally { move(start); }
+  }
+
+  window.addEventListener("keydown",stop);
+  try { await run(); }
+  catch (e) { console.error("[PDF]", e.name === "SecurityError" ? "Browser blocked pixel access. Use the viewer's Download button." : e.message); }
+  finally { window.removeEventListener("keydown",stop); }
+})();
